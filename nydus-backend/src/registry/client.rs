@@ -36,6 +36,9 @@ use super::transport::{Fetcher, Transport};
 ///   5. GET the location, the signed CDN URL ───────────────────────▶ 206 bytes
 ///   6. cache the location for the blob, 10 minutes
 ///
+/// reads that start while the first read is getting its token
+///   wait for that token, then continue at step 4
+///
 /// the first read with a `registry_token` in the config, kept as the token
 ///   1. redirect cache ───────────────────────────────────────────▶ miss, step 4
 ///
@@ -98,8 +101,10 @@ impl Client {
     ///
     /// ```text
     /// request with the kept token, none when it expired
+    ///   ├─ none, another request is getting one ──▶ wait for it, use its token
     ///   ├─ not 401 ────────────────────────────────────────────────────────▶ answer
-    ///   └─ 401 ─▶ sent with a token? it is forgotten, request again without
+    ///   └─ 401 ─▶ sent with a token? it is forgotten, request again as above
+    ///              ├─ sent again with another request's newer token ───────▶ answer
     ///              ├─ no WWW-Authenticate ─────────────────────────────────▶ answer
     ///              └─ WWW-Authenticate ─▶ fetch a token, keep it ─▶ request again ─▶ answer
     /// ```
@@ -108,35 +113,51 @@ impl Client {
         F: Fn(HeaderMap) -> Fut,
         Fut: Future<Output = io::Result<Response>>,
     {
-        self.authorizer.authorize(&mut headers);
-        let response = request(headers.clone()).await?;
-        if response.status != StatusCode::UNAUTHORIZED {
+        let mut first_request = self.authorizer.authorize_or_wait(&mut headers).await;
+        let mut response = self.send(&headers, &request).await?;
+        if response.status == StatusCode::UNAUTHORIZED {
+            if let Some(stale) = headers.remove(AUTHORIZATION) {
+                self.authorizer.invalidate(&stale);
+                // This request was sent with a token, so it doesn't hold
+                // `first_request` and can wait for it.
+                first_request = self.authorizer.authorize_or_wait(&mut headers).await;
+                response = self.send(&headers, &request).await?;
+            }
+        }
+        if response.status != StatusCode::UNAUTHORIZED || headers.contains_key(AUTHORIZATION) {
             return Ok(response);
         }
 
-        let challenge_response = match headers.remove(AUTHORIZATION) {
-            Some(stale) => {
-                self.authorizer.invalidate(&stale);
-                request(headers.clone()).await?
-            }
-            None => response,
-        };
-
-        let challenge = challenge_response
+        let challenge = response
             .headers
             .get(WWW_AUTHENTICATE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<Challenge>().ok());
         let Some(challenge) = challenge else {
-            return Ok(challenge_response);
+            return Ok(response);
         };
 
         let authorization = self
             .authorizer
             .authenticate(&self.auth_transport, challenge)
             .await?;
+        drop(first_request);
         headers.insert(AUTHORIZATION, authorization);
         request(headers).await
+    }
+
+    /// Sends `request` with `headers`. For a request without a token, records
+    /// whether the registry served it.
+    async fn send<F, Fut>(&self, headers: &HeaderMap, request: &F) -> io::Result<Response>
+    where
+        F: Fn(HeaderMap) -> Fut,
+        Fut: Future<Output = io::Result<Response>>,
+    {
+        let response = request(headers.clone()).await?;
+        if !headers.contains_key(AUTHORIZATION) {
+            self.authorizer.record_status_without_token(response.status);
+        }
+        Ok(response)
     }
 
     /// Fetches the `range` of a blob for an on-demand read, its body resumed

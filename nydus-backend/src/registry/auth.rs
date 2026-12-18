@@ -12,6 +12,7 @@
 
 use std::io;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use http_auth::ChallengeParser;
 use nydus_telemetry::metrics::Metrics;
 use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
 
@@ -223,7 +225,8 @@ impl FetchTokenResponse {
 ///   └─ generation        ◀─ 0
 ///
 /// authorize (every outgoing request)
-///   └─ authorization is Some and valid ──▶ attach Authorization header ──▶ 2xx
+///   ├─ authorization is Some and valid ──▶ attach Authorization header ──▶ 2xx
+///   └─ none ──▶ the first request goes alone, the others wait for its token
 ///
 /// 401 response
 ///   ├─ invalidate(stale) ──▶ clear authorization when it still matches stale
@@ -270,6 +273,14 @@ pub(crate) struct Authorizer {
     /// of challenged requests fetches one token and the rest reuse it.
     handshake: tokio::sync::Mutex<()>,
 
+    /// Held by the first request sent without a token until it gets a token
+    /// or ends. Requests that start meanwhile wait for it.
+    first_request: tokio::sync::RwLock<()>,
+
+    /// True once the registry serves a request sent without a token, false
+    /// again after a `401`. While true, requests don't wait for a token.
+    anonymous: AtomicBool,
+
     /// The metrics of the image the authorizer serves.
     metrics: Arc<Metrics>,
 }
@@ -295,6 +306,8 @@ impl Authorizer {
                 generation: 0,
             }),
             handshake: tokio::sync::Mutex::new(()),
+            first_request: tokio::sync::RwLock::new(()),
+            anonymous: AtomicBool::new(false),
             metrics,
         })
     }
@@ -348,6 +361,40 @@ impl Authorizer {
             .map(|authorization| authorization.value().clone())
         {
             headers.insert(AUTHORIZATION, value);
+        }
+    }
+
+    /// Like [`Self::authorize`], but when there is no token yet, only the
+    /// first request goes without one. It gets the returned guard and holds it
+    /// until it has a token. The other requests wait for it and use its token.
+    pub(crate) async fn authorize_or_wait(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.authorize(headers);
+        if headers.contains_key(AUTHORIZATION) || self.anonymous.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        if let Ok(first_request) = self.first_request.try_write() {
+            return Some(first_request);
+        }
+
+        // Wait for the first request. If it got no token, send this one
+        // without a token too.
+        drop(self.first_request.read().await);
+        self.authorize(headers);
+        None
+    }
+
+    /// Records whether the registry needs a token, from the `status` of a
+    /// request sent without one: a success means no, a `401` means yes, and
+    /// anything else, such as a `429`, doesn't tell.
+    pub(crate) fn record_status_without_token(&self, status: StatusCode) {
+        if status.is_success() || status.is_redirection() {
+            self.anonymous.store(true, Ordering::Relaxed);
+        } else if status == StatusCode::UNAUTHORIZED {
+            self.anonymous.store(false, Ordering::Relaxed);
         }
     }
 
@@ -602,6 +649,28 @@ mod tests {
                 ok
             );
         }
+    }
+
+    #[test]
+    fn a_success_sets_anonymous_and_only_a_401_clears_it() {
+        let authorizer = Authorizer::new(None, None, Arc::new(Metrics::new())).unwrap();
+        let anonymous = |status| {
+            authorizer.record_status_without_token(status);
+            authorizer.anonymous.load(Ordering::Relaxed)
+        };
+
+        assert!(!anonymous(StatusCode::TOO_MANY_REQUESTS));
+        assert!(anonymous(StatusCode::PARTIAL_CONTENT));
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            assert!(anonymous(status), "{status}");
+        }
+        assert!(!anonymous(StatusCode::UNAUTHORIZED));
+        assert!(!anonymous(StatusCode::NOT_FOUND));
     }
 
     #[test]

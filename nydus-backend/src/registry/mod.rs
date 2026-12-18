@@ -579,6 +579,7 @@ mod tests {
         delay: Duration,
         first: AtomicBool,
         challenges: AtomicU32,
+        refused: AtomicU32,
     }
 
     impl AuthGate {
@@ -587,6 +588,7 @@ mod tests {
                 delay,
                 first: AtomicBool::new(true),
                 challenges: AtomicU32::new(0),
+                refused: AtomicU32::new(0),
             })
         }
 
@@ -594,9 +596,25 @@ mod tests {
             self.challenges.load(Ordering::SeqCst)
         }
 
+        fn refused(&self) -> u32 {
+            self.refused.load(Ordering::SeqCst)
+        }
+
         async fn answer(&self, headers: HeaderMap) -> io::Result<Response> {
-            if self.first.swap(false, Ordering::SeqCst) {
+            if !headers.contains_key(AUTHORIZATION) && self.first.swap(false, Ordering::SeqCst) {
                 tokio::time::sleep(self.delay).await;
+            }
+            if headers
+                .get(AUTHORIZATION)
+                .is_some_and(|value| value == "Bearer refused")
+            {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Ok(Response {
+                    status: StatusCode::UNAUTHORIZED,
+                    headers: HeaderMap::new(),
+                    body: stream::empty().boxed(),
+                    fallback: Arc::default(),
+                });
             }
             if headers.contains_key(AUTHORIZATION) {
                 let mut headers = HeaderMap::new();
@@ -2453,15 +2471,15 @@ backend:
         }
     }
 
-    #[test]
-    fn concurrent_reads_each_complete_the_auth_handshake() {
-        let gate = AuthGate::new(Duration::from_millis(100));
+    /// A registry with basic credentials and the `extra_config` lines that
+    /// sends its blob `GET`s to `fetcher` instead of the network.
+    fn create_test_registry(fetcher: impl Fetcher + 'static, extra_config: &str) -> Arc<Registry> {
         let dead_addr = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap();
         let config: Config = serde_yaml::from_str(&format!(
-            "backend:\n  type: registry\n  config:\n    addr: http://{dead_addr}\n    repository: library/ubuntu\n    auth: YWxpY2U6c2VjcmV0\nprefetch:\n  retry_interval: 1ms\n"
+            "backend:\n  type: registry\n  config:\n    addr: http://{dead_addr}\n    repository: library/ubuntu\n    auth: YWxpY2U6c2VjcmV0\n{extra_config}prefetch:\n  retry_interval: 1ms\n"
         ))
         .unwrap();
         let BackendConfig::Registry(registry_config) = &config.backend else {
@@ -2470,29 +2488,153 @@ backend:
         let mut registry =
             Registry::new(&config, registry_config, Arc::new(Metrics::new()), None).unwrap();
         Arc::get_mut(&mut registry.client).unwrap().transport = Transport::Direct {
-            fetcher: Box::new(gate.clone()),
+            fetcher: Box::new(fetcher),
         };
-        let registry = Arc::new(registry);
+        Arc::new(registry)
+    }
 
-        let readers: Vec<_> = (0..2)
+    /// Reads two bytes of the test blob on each of `readers` threads at once.
+    fn read_concurrently(registry: &Arc<Registry>, readers: usize) -> Vec<io::Result<[u8; 2]>> {
+        let readers: Vec<_> = (0..readers)
             .map(|_| {
                 let registry = registry.clone();
                 thread::spawn(move || {
                     let mut buf = [0u8; 2];
                     registry
-                        .get(&TEST_BLOB_ID, 0, buf.len())
-                        .unwrap()
-                        .read_exact(&mut buf)
-                        .unwrap();
-                    buf
+                        .get(&TEST_BLOB_ID, 0, buf.len())?
+                        .read_exact(&mut buf)?;
+                    Ok(buf)
                 })
             })
             .collect();
-        for reader in readers {
-            assert_eq!(&reader.join().unwrap(), b"ok");
+        readers.into_iter().map(|r| r.join().unwrap()).collect()
+    }
+
+    #[test]
+    fn concurrent_reads_draw_one_challenge() {
+        let gate = AuthGate::new(Duration::from_millis(100));
+        let registry = create_test_registry(gate.clone(), "");
+
+        for read in read_concurrently(&registry, 8) {
+            assert_eq!(&read.unwrap(), b"ok");
         }
 
-        assert_eq!(gate.challenges(), 2);
+        // The first read held the others until its challenge was answered.
+        assert_eq!(gate.challenges(), 1);
+    }
+
+    #[test]
+    fn concurrent_reads_refused_with_the_configured_token_draw_one_challenge() {
+        let gate = AuthGate::new(Duration::from_millis(100));
+        let registry = create_test_registry(gate.clone(), "    registry_token: refused\n");
+
+        for read in read_concurrently(&registry, 8) {
+            assert_eq!(&read.unwrap(), b"ok");
+        }
+
+        // The reads that sent the refused token waited, like the rest, for
+        // the first read without one to have its challenge answered.
+        assert!(gate.refused() >= 1);
+        assert_eq!(gate.challenges(), 1);
+    }
+
+    /// A test fetcher that serves every read without a token, like a registry
+    /// without auth.
+    /// - It answers the first read after 100 ms.
+    /// - With `first_fails`, it fails the first read and refuses the reads
+    ///   sent before that.
+    /// - With `pair`, it answers the second and third reads only once both
+    ///   arrived, so they fail if they wait for each other.
+    struct NoAuthTestFetcher {
+        calls: AtomicU32,
+        first_fails: bool,
+        failed: AtomicBool,
+        pair: Option<tokio::sync::Barrier>,
+    }
+
+    impl NoAuthTestFetcher {
+        fn failing_the_first_read() -> NoAuthTestFetcher {
+            NoAuthTestFetcher::new(true, false)
+        }
+
+        fn pairing_later_reads() -> NoAuthTestFetcher {
+            NoAuthTestFetcher::new(false, true)
+        }
+
+        fn new(first_fails: bool, pair: bool) -> NoAuthTestFetcher {
+            NoAuthTestFetcher {
+                calls: AtomicU32::new(0),
+                first_fails,
+                failed: AtomicBool::new(false),
+                pair: pair.then(|| tokio::sync::Barrier::new(2)),
+            }
+        }
+
+        async fn answer(&self, headers: HeaderMap) -> io::Result<Response> {
+            assert!(!headers.contains_key(AUTHORIZATION));
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if self.first_fails {
+                    self.failed.store(true, Ordering::SeqCst);
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+            } else if self.first_fails && !self.failed.load(Ordering::SeqCst) {
+                return Err(io::Error::other("sent before the first read failed"));
+            } else if let Some(pair) = &self.pair {
+                tokio::time::timeout(Duration::from_secs(10), pair.wait())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reads waited in turn"))?;
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_RANGE, "bytes 0-1/2".parse().unwrap());
+            Ok(Response {
+                status: StatusCode::PARTIAL_CONTENT,
+                headers,
+                body: stream::iter([Ok(Bytes::from_static(b"ok"))]).boxed(),
+                fallback: Arc::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Fetcher for NoAuthTestFetcher {
+        async fn get(&self, _url: &Url, headers: HeaderMap) -> io::Result<Response> {
+            self.answer(headers).await
+        }
+
+        async fn prefetch(&self, _url: &Url, headers: HeaderMap) -> io::Result<Response> {
+            self.answer(headers).await
+        }
+
+        fn source(&self) -> Source {
+            Source::Http
+        }
+    }
+
+    #[test]
+    fn reads_waiting_for_a_failed_first_read_go_on() {
+        let registry = create_test_registry(NoAuthTestFetcher::failing_the_first_read(), "");
+
+        let reads = read_concurrently(&registry, 8);
+
+        assert_eq!(reads.iter().filter(|read| read.is_err()).count(), 1);
+        for read in reads.into_iter().flatten() {
+            assert_eq!(&read, b"ok");
+        }
+    }
+
+    #[test]
+    fn reads_from_a_registry_without_auth_go_at_once() {
+        let registry = create_test_registry(NoAuthTestFetcher::pairing_later_reads(), "");
+
+        for read in read_concurrently(&registry, 1) {
+            assert_eq!(&read.unwrap(), b"ok");
+        }
+        // Served without an `Authorization`, the next reads don't wait for
+        // each other.
+        for read in read_concurrently(&registry, 2) {
+            assert_eq!(&read.unwrap(), b"ok");
+        }
     }
 
     #[test]
